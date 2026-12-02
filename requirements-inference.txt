@@ -1,0 +1,22 @@
+# Inference pins: the stack the released weights were validated with (CPU fp32 reference + GPU runs).
+# Install torch for your CUDA version first, e.g.  pip install torch==2.11.0 torchaudio==2.11.0
+torch==2.11.0
+torchaudio==2.11.0
+flash-linear-attention==0.5.1
+transformers==5.22.2
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub>=1.31,<2.0
+accelerate==1.13.0
+einops==0.8.2
+numpy==2.4.4
+pillow
+# image tokenizer (Apache-2.0): FLUX.2 1D tokenizer package; downloads fmorgens/flux2-1d-tokenizer-preview + the FLUX.2 VAE
+flux2-1d-tokenizer>=0.1.1
+diffusers==0.39.0
+# audio codec (WavTokenizer code is vendored in src/third_party)
+pyyaml
+soundfile
+scipy
+# optional: the real flash-attn; without it inference uses a torch scaled_dot_product_attention stand-in
+# flash-attn==2.8.3

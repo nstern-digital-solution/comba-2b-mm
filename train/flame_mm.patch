@@ -1,0 +1,363 @@
+diff --git a/flame/data.py b/flame/data.py
+index c9a5bc6..57a208c 100644
+--- a/flame/data.py
++++ b/flame/data.py
+@@ -3,6 +3,8 @@
+ from __future__ import annotations
+ 
+ import copy
++import glob
++import os
+ import pickle
+ from copy import deepcopy
+ from dataclasses import dataclass
+@@ -14,6 +16,7 @@ import torch
+ from datasets import Dataset, IterableDataset, interleave_datasets, load_dataset
+ from datasets.iterable_dataset import ShufflingConfig
+ from torch.distributed.checkpoint.stateful import Stateful
++from torch.utils.data import IterableDataset as TorchIterableDataset
+ from torchdata.stateful_dataloader import StatefulDataLoader
+ from transformers import PreTrainedTokenizer
+ 
+@@ -210,6 +213,127 @@ class OnlineTokenizedIterableDataset(IterableDataset):
+         self.tokens = deepcopy(state_dict['tokens'])
+ 
+ 
++class PretokenizedShards(TorchIterableDataset):
++    """
++    Streams pre-tokenized ``uint32`` ``.bin`` shards (a flat token-id stream, no
++    header) and packs them into fixed ``seq_len`` windows for varlen training,
++    emitting ``cu_seqlens`` from ``eot_id`` boundaries so the collator/model apply
++    block-diagonal per-document attention (no cross-document attention).
++
++    - Multiple ``roots`` are interleaved with sampling weights ``probs`` (the
++      datamix), drawn at shard granularity.
++    - Files are sharded across DP ranks; windows are strided across dataloader
++      workers, so every (rank, worker) yields a disjoint set of windows. This works
++      even for sources with very few shards (e.g. voxpopuli_s2s = 12 shards), which
++      per-(rank x worker) file sharding would starve.
++    - ``uint32 -> int64`` cast (torch embeddings require signed long); all ids are
++      < 2^31 so this is lossless.
++    - Infinite stream: re-shuffles each epoch. Coarse resumability via ``state_dict``
++      (restores epoch + #shards consumed; the sub-shard remainder is dropped, which
++      is negligible for pretraining).
++
++    Yields ``{'input_ids': LongTensor[seq_len], 'cu_seqlens': IntTensor[n_docs+1]}``.
++    ``bos_id`` is accepted but not prepended — documents are EOT-separated, matching
++    the corpus (BOS is not stored).
++    """
++
++    def __init__(
++        self,
++        roots: List[str],
++        seq_len: int,
++        rank: int = 0,
++        world_size: int = 1,
++        probs: Optional[List[float]] = None,
++        eot_id: int = 0,
++        bos_id: Optional[int] = None,
++        seed: int = 42,
++    ):
++        self.roots = list(roots)
++        self.shards = [sorted(glob.glob(os.path.join(r, '**', '*.bin'), recursive=True)) for r in self.roots]
++        for r, s in zip(self.roots, self.shards):
++            logger.info(f'PretokenizedShards: {len(s)} .bin shards under {r}')
++            if not s:
++                raise ValueError(f'PretokenizedShards: no .bin files found under {r}')
++        self.seq_len = seq_len
++        self.rank = rank
++        self.world_size = world_size
++        if probs is None:
++            probs = [float(len(s)) for s in self.shards]   # ~ proportional to data volume
++        total = float(sum(probs))
++        self.probs = [p / total for p in probs]
++        self.eot_id = eot_id
++        self.bos_id = bos_id
++        self.seed = seed
++        self._epoch = 0
++        self._resume_skip = 0
++        self._shards_done = 0
++
++    def set_epoch(self, epoch: int):
++        self._epoch = epoch
++
++    def __iter__(self):
++        info = torch.utils.data.get_worker_info()
++        wid = info.id if info is not None else 0
++        nworkers = info.num_workers if info is not None else 1
++        # files sharded by DP rank (robust for low-shard sources); windows strided by worker
++        my = [files[self.rank::self.world_size] for files in self.shards]
++
++        epoch = self._epoch
++        skip = self._resume_skip
++        self._resume_skip = 0
++        win_idx = 0
++        while True:                                        # infinite: loop epochs
++            # Persist epoch back to self so state_dict()/resume see the CURRENT epoch,
++            # not the stale one from iterator start. Without this, crossing an epoch
++            # boundary makes resume regenerate the wrong shuffle (seed+epoch). And
++            # seed _shards_done to the (per-epoch) resume skip so the saved resume
++            # point is consistent from the very start of each epoch. (Resume consistency.)
++            self._epoch = epoch
++            rng = np.random.default_rng(self.seed + epoch)
++            orders = [rng.permutation(len(f)).tolist() for f in my]
++            cursors = [0] * len(my)
++            drawn = 0
++            self._shards_done = skip
++            buf = np.empty(0, dtype=np.int64)
++            active = [i for i in range(len(my)) if orders[i]]
++            while active:
++                while buf.size < self.seq_len and active:
++                    w = np.array([self.probs[i] for i in active], dtype=np.float64)
++                    w = w / w.sum()
++                    ri = active[int(rng.choice(len(active), p=w))]
++                    path = my[ri][orders[ri][cursors[ri]]]
++                    cursors[ri] += 1
++                    if cursors[ri] >= len(orders[ri]):
++                        active = [i for i in active if cursors[i] < len(orders[i])]
++                    drawn += 1
++                    if drawn <= skip:                      # coarse resume: skip consumed shards
++                        continue
++                    arr = np.asarray(np.memmap(path, dtype=np.uint32, mode='r'), dtype=np.int64)
++                    buf = np.concatenate([buf, arr]) if buf.size else arr
++                    self._shards_done = drawn
++                while buf.size >= self.seq_len:
++                    chunk = buf[:self.seq_len]
++                    buf = buf[self.seq_len:]
++                    if (win_idx % nworkers) == wid:
++                        ends = (np.flatnonzero(chunk == self.eot_id) + 1).tolist()
++                        if not ends or ends[-1] != self.seq_len:
++                            ends.append(self.seq_len)
++                        yield {
++                            'input_ids': torch.from_numpy(chunk.copy()),
++                            'cu_seqlens': torch.tensor([0] + ends, dtype=torch.int32),
++                        }
++                    win_idx += 1
++            epoch += 1
++            skip = 0
++
++    def state_dict(self):
++        return {'epoch': self._epoch, 'shards_done': self._shards_done}
++
++    def load_state_dict(self, state_dict):
++        self._epoch = state_dict.get('epoch', 0)
++        self._resume_skip = state_dict.get('shards_done', 0)
++
++
+ class BufferShuffledExamplesIterable(datasets.iterable_dataset.BufferShuffledExamplesIterable):
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+@@ -395,8 +519,10 @@ class DataCollatorForLanguageModeling:
+ 
+             # --- cu_seqlens calculation logic remains the same ---
+             if 'cu_seqlens' in examples[0]:
++                # 1-D [num_seqs+1] — prepare_position_ids and flash-attn varlen both
++                # require 1-D cu_seqlens (do NOT unsqueeze a batch dim here).
+                 batch['cu_seqlens'] = (
+-                    torch.cat([example['cu_seqlens'] for example in examples], dim=0).unsqueeze(0).to(dtype=torch.int32)
++                    torch.cat([example['cu_seqlens'] for example in examples], dim=0).to(dtype=torch.int32)
+                 )  # Ensure int32
+             else:
+                 # determine boundaries by bos/eos positions
+@@ -555,6 +681,16 @@ def build_dataset(
+     seed: Optional[int] = None,
+ ) -> IterableDataset:
+     color = utils.Color
++    # Pretokenized raw .bin corpus (multimodal): no HF load / no online tokenization.
++    # `data_dir` is a comma-separated list of roots (the datamix); `data_probs` their
++    # sampling weights. build_dataloader() detects this dict and builds PretokenizedShards.
++    if dataset == 'pretokenized':
++        roots = [d.strip() for d in (data_dir or '').split(',') if d.strip()]
++        if not roots:
++            raise ValueError("dataset='pretokenized' requires --training.data_dir (one or more roots)")
++        probs = [float(p) for p in data_probs.split(',')] if data_probs else None
++        logger.info(f"Pretokenized corpus: roots={roots} probs={probs}")
++        return {'__pretokenized__': True, 'roots': roots, 'probs': probs, 'seed': seed}
+     min_num_shards = dp_degree * num_workers if dp_degree else None
+     if len(dataset.split(',')) == 1:
+         dataset = load_dataset(
+@@ -741,9 +877,36 @@ def build_dataloader(
+     persistent_workers: bool = False,
+     snapshot_every_n_steps: Optional[int] = 1,
+ ):
+-    dataset = OnlineTokenizedIterableDataset(
+-        dataset=dataset, tokenizer=tokenizer, seq_len=seq_len, rank=rank, world_size=world_size
+-    )
++    if isinstance(dataset, dict) and dataset.get('__pretokenized__'):
++        eot = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
++        seed = int(dataset.get('seed', 42))
++        if os.environ.get('USE_PERMUTED_LOADER') == '1':
++            # Balanced document-level shuffle (custom_models/permuted_doc_shards.py). A
++            # one-epoch permutation covers every doc once at its natural volume share, so
++            # per-root DATA_PROBS are meaningless here -> require them unset.
++            assert not dataset.get('probs'), \
++                'USE_PERMUTED_LOADER=1 ignores DATA_PROBS (one-epoch permutation); unset it.'
++            from custom_models.permuted_doc_shards import PermutedDocShards
++            logger.info(f'Pretokenized loader: PermutedDocShards (doc-level shuffle, seed={seed})')
++            dataset = PermutedDocShards(
++                roots=dataset['roots'], seq_len=seq_len, rank=rank, world_size=world_size,
++                eot_id=eot, bos_id=tokenizer.bos_token_id, seed=seed,
++            )
++        else:
++            dataset = PretokenizedShards(
++                roots=dataset['roots'],
++                seq_len=seq_len,
++                rank=rank,
++                world_size=world_size,
++                probs=dataset.get('probs'),
++                eot_id=eot,
++                bos_id=tokenizer.bos_token_id,
++                seed=seed,
++            )
++    else:
++        dataset = OnlineTokenizedIterableDataset(
++            dataset=dataset, tokenizer=tokenizer, seq_len=seq_len, rank=rank, world_size=world_size
++        )
+     return ParallelAwareDataLoader(
+         rank=rank,
+         dataset=dataset,
+diff --git a/flame/train.py b/flame/train.py
+index 461fcc0..17ce795 100644
+--- a/flame/train.py
++++ b/flame/train.py
+@@ -42,6 +42,59 @@ def build_tokenizer(job_config: JobConfig) -> AutoTokenizer:
+     return AutoTokenizer.from_pretrained(job_config.model.tokenizer_path)
+ 
+ 
++# --- Multimodal early-fusion instrumentation ---------------------------------
++# Unified-vocab modality ranges (text / image=FLUX.2 VAE / audio=WavTokenizer).
++# A token's modality is a function of its id, so no extra data stream is needed.
++MODALITY_RANGES = {"text": (0, 131072), "image": (131072, 196608), "audio": (196608, 200704)}
++# How often to log per-modality CE. It costs one extra (no-grad) forward per
++# modality, so keep it infrequent — this is a divergence/collapse detector, not
++# a training signal. Overridable via env.
++PERMOD_EVERY = int(os.environ.get("PERMOD_EVERY", "500"))
++
++
++@torch.no_grad()
++def compute_per_modality_ce(model, input_ids, labels, position_ids, cu_seqlens):
++    """Detached per-modality cross-entropy via masked labels.
++
++    Each modality's CE is the model's own (fused, mean) loss over ONLY that
++    modality's target positions — normalized by that modality's token count, not
++    the global count, so image tokens (which dominate) can't hide text collapse.
++    Reuses the model's loss path (handles fused-CE + DTensor correctly).
++    """
++    out = {}
++    for name, (lo, hi) in MODALITY_RANGES.items():
++        mask = (labels >= lo) & (labels < hi)
++        n = int(mask.sum().item())
++        out[f"tokens/{name}"] = n
++        if n == 0:
++            continue
++        masked = labels.clone()
++        masked[~mask] = -100  # ignore_index -> excluded from CE + its denominator
++        # run under bf16 autocast (the main step does too); flash-attn rejects fp32
++        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
++            o = model(input_ids=input_ids, labels=masked, position_ids=position_ids, cu_seqlens=cu_seqlens)
++        out[f"loss/ce_{name}"] = o.loss.item()
++    return out
++
++
++# Optimizer: default AdamW, or Muon (matrices) + AdamW (embeddings/norms/1D) when
++# USE_MUON=1. Muon is the token-efficiency win Kimi used for its linear/hybrid models;
++# see custom_models/muon.py. Selection is env-gated so smoke and 50B runs share one code path.
++# The Muon path MUST also swap the LR-scheduler builder: Muon and AdamW have different
++# base LRs, and the stock scheduler container would clobber the AdamW base_lr with Muon's
++# on resume (running AdamW ~2x too hot after the first chunk) — build_muon_lr_schedulers
++# returns a per-scheduler-stateful container instead. Keep both swaps in lockstep.
++_build_optimizers_fn = build_optimizers
++_build_lr_schedulers_fn = build_lr_schedulers
++if os.environ.get("USE_MUON", "0") == "1":
++    _build_optimizers_fn = custom_models.build_muon_optimizers
++    _build_lr_schedulers_fn = custom_models.build_muon_lr_schedulers
++    logger.info(
++        f"USE_MUON=1 -> native torch.optim.Muon + AdamW + per-optimizer LR schedulers "
++        f"(MUON_LR={os.environ.get('MUON_LR', '6e-4')}, "
++        f"adjust_lr_fn={os.environ.get('MUON_ADJUST_LR_FN', 'match_rms_adamw')})"
++    )
++
+ register_train_spec(
+     TrainSpec(
+         name="fla",
+@@ -49,8 +102,8 @@ register_train_spec(
+         config=AutoConfig,
+         parallelize_fn=parallelize_fla,
+         pipelining_fn=pipeline_fla,
+-        build_optimizers_fn=build_optimizers,
+-        build_lr_schedulers_fn=build_lr_schedulers,
++        build_optimizers_fn=_build_optimizers_fn,
++        build_lr_schedulers_fn=_build_lr_schedulers_fn,
+         build_dataloader_fn=build_dataloader,
+         build_tokenizer_fn=build_tokenizer,
+         build_loss_fn=build_cross_entropy_loss,
+@@ -217,7 +270,12 @@ def main(job_config: JobConfig):
+             and FusedLinearCrossEntropyLoss is not None
+         ):
+             model.criterion = FusedLinearCrossEntropyLoss(
+-                num_chunks=8 // parallel_dims.tp
++                num_chunks=8 // parallel_dims.tp,
++                # Chameleon-style early-fusion stability: penalize the max logit (L2)
++                # so cross-modal logit growth over the shared 200k vocab can't overflow
++                # bf16. fla's fused kernel applies this with no extra logit materialization.
++                use_l2warp=True,
++                l2_penalty_factor=1e-4,
+             )
+         # defer weight initialization until after parallelisms are applied
+         model.apply(lambda m: setattr(m, "_is_hf_initialized", False))
+@@ -572,15 +630,50 @@ def main(job_config: JobConfig):
+                     * (job_config.training.steps - train_state.step)
+                     / train_state.step
+                 )
++                extra_metrics = {
++                    "optimizer/lr": last_lr,
++                    "optimizer/grad_norm": grad_norm.item(),
++                    "optimizer/skipped_step": train_state.skipped_step,
++                }
++                # Per-optimizer LR when there is more than one (Muon + AdamW). Makes the
++                # two base LRs visible and, crucially, catches any scheduler-resume LR
++                # clobber (AdamW must stay ~lr, not jump to the Muon LR after a resume).
++                if len(lr_schedulers.schedulers) > 1:
++                    group_lrs = [s.get_last_lr()[0] for s in lr_schedulers.schedulers]
++                    for gi, glr in enumerate(group_lrs):
++                        extra_metrics[f"optimizer/lr_group{gi}"] = glr
++                    if train_state.step % PERMOD_EVERY == 0:
++                        logger.info(f"group LRs @ step {train_state.step}: "
++                                    + " ".join(f"g{gi}={glr:.3e}" for gi, glr in enumerate(group_lrs)))
++                # Per-modality CE (early-fusion divergence/collapse detector). Guarded
++                # so a logging failure can never take down the run; uses the last
++                # micro-batch still in scope.
++                if PERMOD_EVERY > 0 and train_state.step % PERMOD_EVERY == 0:
++                    try:
++                        pm = compute_per_modality_ce(model, input_ids, labels, position_ids, cu_seqlens)
++                        extra_metrics.update(pm)
++                        # also print to stderr so it's visible LIVE in the log tail
++                        # (wandb is offline on the compute node) — this is the real-time
++                        # per-modality convergence signal.
++                        # strip the metric-namespace prefix to get the bare modality
++                        # name ("text"/"image"/"audio"). NB: "loss/ce_text" has TWO
++                        # segments after the prefix, so rsplit("/") would yield "ce_text"
++                        # and silently drop the value from the live line (tokens/ works
++                        # by luck since it has one). Strip the exact prefix instead.
++                        ce = {k[len("loss/ce_"):]: v for k, v in pm.items() if k.startswith("loss/ce_")}
++                        ntok = {k[len("tokens/"):]: v for k, v in pm.items() if k.startswith("tokens/")}
++                        logger.info(
++                            f"per-modality CE @ step {train_state.step}  "
++                            + "  ".join(f"{m}={ce[m]:.3f}" for m in ("text", "image", "audio") if m in ce)
++                            + "  | tokens " + " ".join(f"{m}={ntok.get(m, 0)}" for m in ("text", "image", "audio"))
++                        )
++                    except Exception as e:
++                        logger.warning(f"per-modality CE logging failed (non-fatal): {e}")
+                 metric_logger.log(
+                     train_state.step,
+                     global_avg_loss,
+                     global_max_loss,
+-                    extra_metrics={
+-                        "optimizer/lr": last_lr,
+-                        "optimizer/grad_norm": grad_norm.item(),
+-                        "optimizer/skipped_step": train_state.skipped_step,
+-                    },
++                    extra_metrics=extra_metrics,
+                 )
+ 
+                 logger.info(

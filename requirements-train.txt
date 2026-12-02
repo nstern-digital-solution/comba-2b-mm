@@ -1,0 +1,25 @@
+# Training pins: the Leonardo stack (CUDA 12.6). Source: train/longctx/install_stack.sh (exact pins) and
+# train/slurm/install_deps.sh (the original, unpinned one-time installer). Python 3.11.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.11.0
+torchaudio==2.11.0
+transformers==4.57.6
+tokenizers==0.22.2
+accelerate==1.13.0
+einops==0.8.2
+huggingface_hub==0.36.2
+safetensors==0.8.0
+numpy==2.4.4
+flash-linear-attention==0.5.1
+datasets==4.1.1
+pyarrow
+wandb
+tqdm
+tyro
+boto3
+flash-attn==2.8.3          # compiled from source: pip install --no-build-isolation flash-attn==2.8.3
+# triton 3.6.0 comes with torch 2.11.
+#
+# Not on PyPI at these versions; install from source (see the "Training recipe" section of the top-level README and train/longctx/install_stack.sh):
+#   torchtitan  @ 0b44d4c   pip install "git+https://github.com/pytorch/torchtitan.git@0b44d4c"      (BSD-3-Clause)
+#   flame       @ 24dea9133e2166da89a563afbdcefb7c55615646   + train/flame_mm.patch                 (MIT)

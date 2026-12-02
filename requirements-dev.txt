@@ -1,0 +1,6 @@
+# Enough to run tests/ on a CPU laptop (torch may be the CPU wheel). fla + transformers are optional (one test is skipped without them).
+numpy
+tokenizers
+pytest
+pillow
+torch
